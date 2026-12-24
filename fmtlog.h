@@ -270,8 +270,10 @@ public:
       int64_t ns_err = tsc2ns(tsc) - ns;
       if (ns_err > 1000000) ns_err = 1000000;
       if (ns_err < -1000000) ns_err = -1000000;
+      double cur_ns_per_tsc = ns_per_tsc_.load(std::memory_order_relaxed);
+      int64_t cur_base_tsc = base_tsc_.load(std::memory_order_relaxed);
       double new_ns_per_tsc =
-        ns_per_tsc_ * (1.0 - (ns_err + ns_err - base_ns_err_) / ((tsc - base_tsc_) * ns_per_tsc_));
+        cur_ns_per_tsc * (1.0 - (ns_err + ns_err - base_ns_err_) / ((tsc - cur_base_tsc) * cur_ns_per_tsc));
       saveParam(tsc, ns, ns_err, new_ns_per_tsc);
     }
 
@@ -288,11 +290,12 @@ public:
     inline int64_t tsc2ns(int64_t tsc) const {
       while (true) {
         uint32_t before_seq = param_seq_.load(std::memory_order_acquire) & ~1;
-        std::atomic_signal_fence(std::memory_order_acq_rel);
-        int64_t ns = base_ns_ + (int64_t)((tsc - base_tsc_) * ns_per_tsc_);
-        std::atomic_signal_fence(std::memory_order_acq_rel);
-        uint32_t after_seq = param_seq_.load(std::memory_order_acquire);
-        if (before_seq == after_seq) return ns;
+        int64_t base_ns = base_ns_.load(std::memory_order_relaxed);
+        int64_t base_tsc = base_tsc_.load(std::memory_order_relaxed);
+        double ns_per_tsc = ns_per_tsc_.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        uint32_t after_seq = param_seq_.load(std::memory_order_relaxed);
+        if (before_seq == after_seq) return base_ns + (int64_t)((tsc - base_tsc) * ns_per_tsc);
       }
     }
 
@@ -303,7 +306,7 @@ public:
       return duration_cast<nanoseconds>(system_clock::now().time_since_epoch()).count();
     }
 
-    double getTscGhz() const { return 1.0 / ns_per_tsc_; }
+    double getTscGhz() const { return 1.0 / ns_per_tsc_.load(std::memory_order_relaxed); }
 
     // Linux kernel sync time by finding the first trial with tsc diff < 50000
     // We try several times and return the one with the mininum tsc diff.
@@ -348,19 +351,18 @@ public:
       base_ns_err_ = base_ns_err;
       next_calibrate_tsc_ = base_tsc + (int64_t)((calibate_interval_ns_ - 1000) / new_ns_per_tsc);
       uint32_t seq = param_seq_.load(std::memory_order_relaxed);
-      param_seq_.store(++seq, std::memory_order_release);
-      std::atomic_signal_fence(std::memory_order_acq_rel);
-      base_tsc_ = base_tsc;
-      base_ns_ = sys_ns + base_ns_err;
-      ns_per_tsc_ = new_ns_per_tsc;
-      std::atomic_signal_fence(std::memory_order_acq_rel);
+      param_seq_.store(++seq, std::memory_order_relaxed);
+      std::atomic_thread_fence(std::memory_order_release);
+      base_tsc_.store(base_tsc, std::memory_order_relaxed);
+      base_ns_.store(sys_ns + base_ns_err, std::memory_order_relaxed);
+      ns_per_tsc_.store(new_ns_per_tsc, std::memory_order_relaxed);
       param_seq_.store(++seq, std::memory_order_release);
     }
 
     alignas(64) std::atomic<uint32_t> param_seq_ = 0;
-    double ns_per_tsc_;
-    int64_t base_tsc_;
-    int64_t base_ns_;
+    std::atomic<double> ns_per_tsc_{};
+    std::atomic<int64_t> base_tsc_{};
+    std::atomic<int64_t> base_ns_{};
     int64_t calibate_interval_ns_;
     int64_t base_ns_err_;
     int64_t next_calibrate_tsc_;
